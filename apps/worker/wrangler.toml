@@ -1,0 +1,11 @@
+name = "media-proxy-worker"
+main = "src/index.ts"
+compatibility_date = "2024-08-01"
+
+[vars]
+account_id="dcc35e62ebc3f0feefa73868abecd621" 
+API_SECRET = "supersecret_proxy_key"
+
+# kv_namespaces = [
+#   { binding = "STREAMS", id = "xxx" }
+# ]

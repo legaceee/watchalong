@@ -1,0 +1,112 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+
+enum StreamStatus {
+  ACTIVE
+  INACTIVE
+  EXPIRED
+}
+
+enum SourceType {
+  M3U8_DIRECT
+  PPV_ST_SCRAPE
+  M3U_PLAYLIST
+}
+
+model User {
+  id           String          @id @default(uuid())
+  email        String          @unique
+  passwordHash String
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  lastLoginAt  DateTime?
+  streams      Stream[]
+  sessions     StreamSession[]
+  auditLogs    AuditLog[]
+  authSessions AuthSession[]
+}
+
+model AuthSession {
+  id          String   @id @default(uuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshHash String
+  expiresAt   DateTime
+
+  @@index([userId])
+}
+
+model Stream {
+  id             String          @id @default(uuid())
+  name           String
+  sourceUrl      String
+  proxyUrl       String?
+  status         StreamStatus    @default(ACTIVE)
+  userId         String
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  viewCount      Int             @default(0)
+  lastAccessedAt DateTime?
+  expiresAt      DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  sources        StreamSource[]
+  sessions       StreamSession[]
+  invite         String?
+  format         String          @default("hls")
+  live           Boolean         @default(false)
+  paused         Boolean         @default(true)
+  position       Float           @default(0)
+  playbackAt     DateTime        @default(now())
+  chatMessages   RoomChatMessage[]
+}
+
+model RoomChatMessage {
+  id        String   @id
+  roomId    String
+  room      Stream   @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  payload   Json
+  bytes     Int
+  createdAt DateTime
+
+  @@index([roomId, createdAt, id])
+  @@index([createdAt])
+}
+
+model StreamSource {
+  id           String     @id @default(uuid())
+  streamId     String
+  stream       Stream     @relation(fields: [streamId], references: [id], onDelete: Cascade)
+  url          String
+  priority     Int        @default(1)
+  sourceType   SourceType @default(M3U8_DIRECT)
+  headers      Json?
+  lastSuccess  DateTime?
+  failureCount Int        @default(0)
+  createdAt    DateTime   @default(now())
+}
+
+model StreamSession {
+  id              String    @id @default(uuid())
+  streamId        String
+  stream          Stream    @relation(fields: [streamId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  startedAt       DateTime  @default(now())
+  endedAt         DateTime?
+  durationSeconds Int?
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String
+  details   Json?
+  createdAt DateTime @default(now())
+}

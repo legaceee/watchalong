@@ -1,0 +1,180 @@
+/* ─── Google Fonts ─────────────────────────────────────────── */
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ─── Base reset ────────────────────────────────────────────── */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: #0a0a0b;
+  color: #f1f1f3;
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 0;
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+/* ─── Focus styles ──────────────────────────────────────────── */
+:focus-visible {
+  outline: 2px solid #5b6ef5;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* ─── Scrollbar ─────────────────────────────────────────────── */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #232328;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #2e2e38;
+}
+
+/* ─── Selection ─────────────────────────────────────────────── */
+::selection {
+  background: rgba(91, 110, 245, 0.3);
+  color: #f1f1f3;
+}
+
+/* ─── Input autofill fix ────────────────────────────────────── */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus {
+  -webkit-box-shadow: 0 0 0 1000px #111113 inset;
+  -webkit-text-fill-color: #f1f1f3;
+  caret-color: #f1f1f3;
+  border-color: #232328;
+  transition: background-color 5000s ease-in-out 0s;
+}
+
+/* ─── Video element ─────────────────────────────────────────── */
+video {
+  display: block;
+  background: #000;
+}
+video::-webkit-media-controls-panel {
+  background: rgba(10,10,11,0.9);
+}
+
+/* ─── Component layer ───────────────────────────────────────── */
+@layer components {
+  /* Buttons */
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 font-medium rounded transition-all duration-150 select-none;
+    @apply focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface-base;
+  }
+  .btn-primary {
+    @apply btn bg-accent hover:bg-accent-dim active:scale-[0.98] text-white px-4 py-2 text-sm;
+  }
+  .btn-ghost {
+    @apply btn text-ink-secondary hover:text-ink-primary hover:bg-surface-hover px-3 py-2 text-sm;
+  }
+  .btn-danger {
+    @apply btn text-danger hover:bg-red-500/10 px-3 py-2 text-sm;
+  }
+  .btn-sm {
+    @apply px-3 py-1.5 text-xs;
+  }
+  .btn-icon {
+    @apply btn p-2 text-ink-secondary hover:text-ink-primary hover:bg-surface-hover;
+  }
+
+  /* Inputs */
+  .input {
+    @apply w-full bg-surface-raised border border-surface-border rounded px-3 py-2 text-sm text-ink-primary placeholder-ink-muted;
+    @apply transition-colors duration-150;
+    @apply focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/30;
+  }
+  .input-mono {
+    @apply input font-mono text-xs;
+  }
+
+  /* Cards */
+  .card {
+    @apply bg-surface-raised border border-surface-border rounded-xl;
+  }
+  .card-hover {
+    @apply card transition-all duration-150 hover:border-accent-border hover:bg-surface-hover;
+  }
+
+  /* Status dots */
+  .dot-live {
+    @apply inline-block w-1.5 h-1.5 rounded-full bg-live animate-pulse-dot;
+  }
+  .dot-warn {
+    @apply inline-block w-1.5 h-1.5 rounded-full bg-warn;
+  }
+  .dot-danger {
+    @apply inline-block w-1.5 h-1.5 rounded-full bg-danger;
+  }
+
+  /* Badges */
+  .badge {
+    @apply inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium;
+  }
+  .badge-live {
+    @apply badge text-live border border-live/20 bg-live/8;
+  }
+  .badge-warn {
+    @apply badge text-warn border border-warn/20 bg-warn/8;
+  }
+  .badge-danger {
+    @apply badge text-danger border border-danger/20 bg-danger/8;
+  }
+  .badge-neutral {
+    @apply badge text-ink-secondary border border-surface-border bg-surface-overlay;
+  }
+
+  /* Nav item */
+  .nav-item {
+    @apply flex items-center gap-3 px-3 py-2 rounded text-sm text-ink-secondary;
+    @apply transition-colors duration-100 hover:text-ink-primary hover:bg-surface-hover;
+  }
+  .nav-item-active {
+    @apply nav-item text-ink-primary bg-surface-hover;
+  }
+
+  /* Divider */
+  .divider {
+    @apply border-t border-surface-border;
+  }
+
+  /* Code */
+  .code-block {
+    @apply font-mono text-xs text-ink-secondary bg-surface-base px-3 py-2 rounded border border-surface-border truncate;
+  }
+}
+
+/* ─── Utility overrides ─────────────────────────────────────── */
+@layer utilities {
+  .bg-live\/8  { background-color: rgba(34,197,94,0.08); }
+  .bg-warn\/8  { background-color: rgba(245,158,11,0.08); }
+  .bg-danger\/8 { background-color: rgba(239,68,68,0.08); }
+  .text-balance { text-wrap: balance; }
+
+  /* GPU hint */
+  .gpu {
+    will-change: transform, opacity;
+    transform: translateZ(0);
+  }
+}

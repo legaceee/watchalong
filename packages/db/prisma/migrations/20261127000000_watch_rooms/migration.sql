@@ -1,0 +1,17 @@
+CREATE TABLE "AuthSession" (
+  "id" TEXT NOT NULL,
+  "userId" TEXT NOT NULL,
+  "refreshHash" TEXT NOT NULL,
+  "expiresAt" TIMESTAMP(3) NOT NULL,
+  CONSTRAINT "AuthSession_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "AuthSession_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE INDEX "AuthSession_userId_idx" ON "AuthSession"("userId");
+
+ALTER TABLE "Stream"
+  ADD COLUMN "invite" TEXT,
+  ADD COLUMN "format" TEXT NOT NULL DEFAULT 'hls',
+  ADD COLUMN "live" BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN "paused" BOOLEAN NOT NULL DEFAULT true,
+  ADD COLUMN "position" DOUBLE PRECISION NOT NULL DEFAULT 0,
+  ADD COLUMN "playbackAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP;
