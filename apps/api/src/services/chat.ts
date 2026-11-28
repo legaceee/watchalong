@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { Server } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { prisma } from '@repo/db';
 import { CHAT_FILE_BYTES, CHAT_RETENTION_MS, CHAT_STICKERS, type ChatContent, type ChatMessage, type RoomMediaState } from '@repo/shared';
 import { allowedOrigin, verifyAccess } from '../middleware/auth';
-import { findRoomAccess } from './room-access';
+import { chatStorage, type ChatStorage } from './chat-storage';
+import { limits, live } from './metrics';
 import { playbackState } from './room-playback';
 import { writeLog } from './api-log';
 
@@ -16,41 +16,11 @@ interface Member {
   expiresAt: number;
   sends: number[];
 }
-interface RoomChat { members: Set<Member>; playback?: RoomMediaState }
+interface RoomChat { members: Set<Member>; playback?: RoomMediaState; sampledAt?: number }
 
 const rooms = new Map<string, RoomChat>();
 const maxPacket = Math.ceil(CHAT_FILE_BYTES / 3) * 4 + 4096;
-let pendingWrites = 0;
-
-async function loadHistory(roomId: string) {
-  return prisma.$queryRaw<{ payload: ChatMessage }[]>`
-    SELECT "payload" FROM (
-      SELECT *, SUM("bytes") OVER (ORDER BY "createdAt" DESC, "id" DESC) AS used
-      FROM (
-        SELECT "id", "payload", "bytes", "createdAt" FROM "RoomChatMessage"
-        WHERE "roomId" = ${roomId}
-          AND "createdAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - ${CHAT_RETENTION_MS} * INTERVAL '1 millisecond'
-        ORDER BY "createdAt" DESC, "id" DESC LIMIT 50
-      ) recent
-    ) bounded
-    WHERE used <= ${5 * 1024 * 1024}
-    ORDER BY "createdAt", "id"
-  `;
-}
-
-async function purgeExpiredChat() {
-  for (let batch = 0; batch < 20; batch++) {
-    const count = await prisma.$executeRaw`
-      DELETE FROM "RoomChatMessage" WHERE "id" IN (
-        SELECT "id" FROM "RoomChatMessage"
-        WHERE "createdAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - ${CHAT_RETENTION_MS} * INTERVAL '1 millisecond'
-        ORDER BY "createdAt" LIMIT 500
-      )
-    `;
-    if (count < 500) break;
-  }
-}
-function validatedContent(value: Record<string, unknown>): ChatContent | null {
+export function validatedContent(value: Record<string, unknown>): ChatContent | null {
   if (value.kind === 'text' && typeof value.text === 'string') {
     const text = value.text.trim();
     return text && text.length <= 800 ? { kind: 'text', text } : null;
@@ -75,8 +45,50 @@ function validatedContent(value: Record<string, unknown>): ChatContent | null {
 
 function send(socket: WebSocket, packet: string) {
   if (socket.readyState !== WebSocket.OPEN) return;
-  if (socket.bufferedAmount + Buffer.byteLength(packet) > 7 * 1024 * 1024) socket.terminate();
-  else socket.send(packet);
+  const bytes = Buffer.byteLength(packet);
+  if (socket.bufferedAmount + bytes > 512 * 1024 || live.outboundBytes + bytes > limits.outboundBytes) {
+    live.slowSockets++;
+    socket.terminate();
+    return;
+  }
+  live.outboundBytes += bytes;
+  socket.send(packet, () => { live.outboundBytes -= bytes; });
+}
+
+function projectPlayback(room: RoomChat) {
+  const state = room.playback!;
+  const elapsed = Math.max(0, Date.now() - (room.sampledAt ?? Date.now())) / 1000;
+  return { ...state, position: state.position + (state.live === state.paused ? elapsed : 0) };
+}
+
+function publicMessage(message: ChatMessage) {
+  if (!('data' in message)) return message;
+  const { data: _data, ...metadata } = message;
+  return metadata;
+}
+
+export async function saveChatMessage(roomId: string, content: ChatContent, userId: string, host: boolean, storage = chatStorage) {
+  if (live.chatWrites >= limits.chatWrites) {
+    live.chatWriteRejected++;
+    return false;
+  }
+  const author = host ? 'Host' : 'Guest ' + userId.slice(0, 4).toUpperCase();
+  const payload = { ...content, id: randomUUID(), at: Date.now(), author, userId };
+  live.chatWrites++;
+  try {
+    await storage.store(roomId, payload, Buffer.byteLength(JSON.stringify(payload)));
+    const packet = JSON.stringify({ type: 'message', message: publicMessage(payload) });
+    const currentRoom = rooms.get(roomId);
+    if (currentRoom) for (const peer of currentRoom.members) {
+      if (peer.expiresAt > Date.now()) send(peer.socket, packet);
+    }
+    return true;
+  } catch (error) {
+    live.chatWriteErrors++;
+    throw error;
+  } finally {
+    live.chatWrites--;
+  }
 }
 
 export function broadcastPlayback(id: string, state: RoomMediaState) {
@@ -84,6 +96,7 @@ export function broadcastPlayback(id: string, state: RoomMediaState) {
   if (!room) return;
   if ((state.revision ?? 0) < (room.playback?.revision ?? 0)) return;
   room.playback = state;
+  room.sampledAt = Date.now();
   const packet = JSON.stringify({ type: 'playback', state });
   for (const member of room.members) {
     if (member.expiresAt > Date.now()) send(member.socket, packet);
@@ -103,17 +116,36 @@ export function invalidateRoomChat(id: string, deleted = false) {
   for (const member of room.members) {
     if (deleted || !member.host) member.socket.close(4403, 'Room access changed');
   }
-  if (deleted) rooms.delete(id);
+  if (deleted) { rooms.delete(id); live.roomCount--; }
 }
 
-export function attachChat(server: Server) {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: maxPacket, perMessageDeflate: false });
+export function attachChat(server: Server, storage: ChatStorage = chatStorage) {
+  const waiting: (() => void)[] = [];
+  async function withJoinSlot(action: () => Promise<void>) {
+    if (live.dbJoins >= limits.dbJoins) await new Promise<void>(resolve => waiting.push(resolve));
+    else live.dbJoins++;
+    try { await action(); }
+    finally {
+      const next = waiting.shift();
+      if (next) next();
+      else live.dbJoins--;
+    }
+  }
+  const histories = new Map<string, Promise<{ payload: ChatMessage }[]>>();
+  function historyFor(id: string) {
+    const pendingHistory = histories.get(id);
+    if (pendingHistory) return pendingHistory;
+    const load = storage.loadHistory(id).finally(() => histories.delete(id));
+    histories.set(id, load);
+    return load;
+  }
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 8192, perMessageDeflate: false });
   const pending = new Set<WebSocket>();
   let cleaning = false;
   function cleanup() {
     if (cleaning) return;
     cleaning = true;
-    void purgeExpiredChat().catch(() => writeLog({
+    void storage.purge().catch(() => writeLog({
       level: 'error', code: 'CHAT_CLEANUP_FAILED', message: 'Expired chat could not be purged. Check the database and migrations.', endpoint: '/api/chat',
     })).finally(() => { cleaning = false; });
   }
@@ -122,8 +154,13 @@ export function attachChat(server: Server) {
   if (server.listening) cleanup();
   else server.once('listening', cleanup);
   server.on('upgrade', (request, socket, head) => {
-    if (request.url !== '/api/chat' || !allowedOrigin(request.headers.origin) || wss.clients.size >= 128 || pending.size >= 24) {
+    if (request.url !== '/api/chat' || !allowedOrigin(request.headers.origin)) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    if (wss.clients.size >= limits.sockets || pending.size >= limits.pendingJoins || waiting.length >= limits.pendingJoins) {
+      live.rejectedUpgrades++;
+      socket.end('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;
     }
     wss.handleUpgrade(request, socket, head, client => wss.emit('connection', client));
@@ -138,6 +175,10 @@ export function attachChat(server: Server) {
     }
     for (const room of rooms.values()) {
       for (const member of room.members) if (member.expiresAt <= now) member.socket.close(4401, 'Session expired');
+      if (room.playback) {
+        const packet = JSON.stringify({ type: 'playback', state: projectPlayback(room) });
+        for (const member of room.members) if (member.expiresAt > now) send(member.socket, packet);
+      }
     }
   }, 20_000);
   timer.unref();
@@ -145,21 +186,24 @@ export function attachChat(server: Server) {
 
   wss.on('connection', socket => {
     pending.add(socket);
+    live.socketConnections++;
+    live.pendingJoins++;
     alive.add(socket);
     socket.on('pong', () => alive.add(socket));
     socket.on('error', () => socket.terminate());
-    const deadline = setTimeout(() => socket.close(4401, 'Authentication required'), 8000);
-    let author: string;
+    const deadline = setTimeout(() => socket.close(1013, 'Chat join timed out'), 15_000);
     let joined: RoomChat | undefined;
     let joinedId: string;
     let member: Member | undefined;
     let authenticating = false;
     socket.on('close', () => {
-      pending.delete(socket);
+      live.socketConnections--;
+      if (pending.delete(socket)) live.pendingJoins--;
       clearTimeout(deadline);
       if (member && joined) {
         joined.members.delete(member);
-        if (!joined.members.size && rooms.get(joinedId) === joined) rooms.delete(joinedId);
+        live.members--;
+        if (!joined.members.size && rooms.get(joinedId) === joined) { rooms.delete(joinedId); live.roomCount--; }
       }
     });
 
@@ -189,39 +233,46 @@ export function attachChat(server: Server) {
         catch { socket.close(4401, 'Session expired'); return; }
         try {
           const id = value.roomId;
-          const [session, room] = await Promise.all([
-            prisma.authSession.findFirst({ where: { id: claims.sessionId, userId: claims.userId, expiresAt: { gt: new Date() } }, select: { id: true } }),
-            findRoomAccess(id, claims.userId, value.invite),
-          ]);
-          if (socket.readyState !== WebSocket.OPEN) return;
-          if (!session || claims.expiresAt <= Date.now()) { socket.close(4401, 'Session expired'); return; }
-          if (!room) { socket.close(4403, 'Room unavailable'); return; }
-          joined = rooms.get(id);
-          if (!joined) {
-            joined = { members: new Set() };
-            rooms.set(id, joined);
-          }
-          if ([...joined.members].filter(item => item.userId === claims.userId).length >= 5) {
-            socket.close(1013, 'Too many active tabs');
-            return;
-          }
-          const host = room.userId === claims.userId;
-          author = host ? 'Host' : 'Guest ' + claims.userId.slice(0, 4).toUpperCase();
-          member = { socket, host, sends: [], ...claims };
-          joinedId = id;
-          joined.members.add(member);
-          const snapshot = playbackState(room);
-          const recent = joined.playback;
-          const state = recent && (recent.revision ?? 0) > (snapshot.revision ?? 0) ? recent : snapshot;
-          send(socket, JSON.stringify({ type: 'playback', state }));
-          const history = await loadHistory(id);
-          if (socket.readyState !== WebSocket.OPEN) return;
-          for (const { payload } of history) {
-            if (payload.at > Date.now() - CHAT_RETENTION_MS) send(socket, JSON.stringify({ type: 'message', message: payload }));
-          }
-          pending.delete(socket);
-          clearTimeout(deadline);
-          send(socket, JSON.stringify({ type: 'ready', userId: claims.userId }));
+          const invite = typeof value.invite === 'string' && /^[0-9a-f]{64}$/.test(value.invite) ? value.invite : null;
+          await withJoinSlot(async () => {
+            if (socket.readyState !== WebSocket.OPEN) return;
+            const room = await storage.authorize(id, claims.userId, claims.sessionId, invite);
+            if (socket.readyState !== WebSocket.OPEN) return;
+            if (!room?.validSession || claims.expiresAt <= Date.now()) { socket.close(4401, 'Session expired'); return; }
+            if (!room.userId) { socket.close(4403, 'Room unavailable'); return; }
+            const existing = rooms.get(id);
+            if (existing && (existing.members.size >= limits.room ||
+                [...existing.members].filter(item => item.userId === claims.userId).length >= 5)) {
+              live.rejectedRoomJoins++;
+              socket.close(1013, 'Room or account tab limit reached');
+              return;
+            }
+            if (!existing) {
+              rooms.set(id, { members: new Set() });
+              live.roomCount++;
+            }
+            const current = rooms.get(id)!;
+            joined = current;
+            joinedId = id;
+            const host = room.userId === claims.userId;
+            member = { socket, host, sends: [], ...claims };
+            current.members.add(member);
+            live.members++;
+            const snapshot = playbackState(room);
+            if (!current.playback || (snapshot.revision ?? 0) >= (current.playback.revision ?? 0)) {
+              current.playback = snapshot;
+              current.sampledAt = Date.now();
+            }
+            const history = await historyFor(id);
+            if (socket.readyState !== WebSocket.OPEN) return;
+            for (const { payload } of history) {
+              if (payload.at > Date.now() - CHAT_RETENTION_MS) send(socket, JSON.stringify({ type: 'message', message: publicMessage(payload) }));
+            }
+            send(socket, JSON.stringify({ type: 'playback', state: projectPlayback(current) }));
+            if (pending.delete(socket)) live.pendingJoins--;
+            clearTimeout(deadline);
+            send(socket, JSON.stringify({ type: 'ready', userId: claims.userId }));
+          });
         } catch {
           void writeLog({ level: 'error', code: 'CHAT_JOIN_FAILED', message: 'The chat server could not check room access.', endpoint: '/api/chat' });
           socket.close(1011, 'Could not join chat');
@@ -231,36 +282,23 @@ export function attachChat(server: Server) {
       const now = Date.now();
       if (member.expiresAt <= now) { socket.close(4401, 'Session expired'); return; }
       if (member.sends.length && now - member.sends[0] >= 10_000) member.sends = member.sends.filter(time => now - time < 10_000);
-      if (member.sends.length >= 10 || ((value.kind === 'image' || value.kind === 'audio') && member.sends.length >= 4)) {
+      if (member.sends.length >= 10) {
         send(socket, JSON.stringify({ type: 'error', message: 'You’re sending messages quickly. Try again shortly.' }));
         return;
       }
       member.sends.push(now);
       const content = validatedContent(value);
-      if (!content || !joined) {
-        send(socket, JSON.stringify({ type: 'error', message: 'Send up to 800 characters or a supported attachment up to 2 MB.' }));
+      if (!content || !joined || content.kind === 'image' || content.kind === 'audio') {
+        send(socket, JSON.stringify({ type: 'error', message: 'Send up to 800 characters or a sticker.' }));
         return;
       }
-      if (pending.has(socket) || pendingWrites >= 24) {
-        send(socket, JSON.stringify({ type: 'error', message: 'Chat storage is busy. Try again shortly.' }));
-        return;
-      }
-      const payload = { ...content, id: randomUUID(), at: now, author, userId: member.userId };
-      const packet = JSON.stringify({ type: 'message', message: payload });
-      pendingWrites++;
       try {
-        await prisma.$executeRaw`
-          INSERT INTO "RoomChatMessage" ("id", "roomId", "payload", "createdAt", "bytes")
-          VALUES (${payload.id}, ${joinedId}, ${JSON.stringify(payload)}::jsonb,
-            to_timestamp(${now}::double precision / 1000) AT TIME ZONE 'UTC', ${Buffer.byteLength(packet)})
-        `;
-        const currentRoom = rooms.get(joinedId);
-        if (currentRoom) for (const peer of currentRoom.members) send(peer.socket, packet);
+        if (pending.has(socket) || !await saveChatMessage(joinedId, content, member.userId, member.host, storage)) {
+          send(socket, JSON.stringify({ type: 'error', message: 'Chat storage is busy. Try again shortly.' }));
+        }
       } catch {
         void writeLog({ level: 'error', code: 'CHAT_WRITE_FAILED', message: 'A chat message could not be saved.', endpoint: '/api/chat' });
         send(socket, JSON.stringify({ type: 'error', message: 'Could not save your message. Try again.' }));
-      } finally {
-        pendingWrites--;
       }
     });
   });

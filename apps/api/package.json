@@ -5,7 +5,9 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "start": "tsx src/index.ts"
+    "start": "tsx src/index.ts",
+    "test:load": "node scripts/load-realtime.cjs",
+    "admin:provision": "node --import tsx scripts/provision-admin.cjs"
   },
   "dependencies": {
     "@repo/db": "workspace:*",

@@ -28,7 +28,7 @@ pnpm --filter @repo/db exec prisma migrate deploy
 pnpm dev
 ```
 
-Open `http://localhost:3000`, register, and create a room. Choose **YouTube**, **Sports**, or **Movies**, search, and select a result. Open the invite link in a separate browser profile and sign in with a second account to check the guest experience. Any signed-in participant in the room can play, pause, or seek in the shared player. Changes are pushed over the room’s WebSocket, with a polling fallback. If a browser blocks automatic playback, click **Enable playback** once on that screen. For live HLS, synchronization uses each viewer’s seekable live window.
+Open `http://localhost:3000`, register, and create a room. Choose **YouTube**, **Sports**, or **Movies**, search, and select a result. Open the invite link in a separate browser profile and sign in with a second account to check the guest experience. Any signed-in participant in the room can play, pause, or seek in the shared player. Changes and periodic drift corrections travel over the room’s WebSocket. The player falls back to HTTP with staggered retries while the socket is offline. If a browser blocks automatic playback, click **Enable playback** once on that screen. For live HLS, synchronization uses each viewer’s seekable live window.
 
 ## Content discovery
 
@@ -46,7 +46,7 @@ The relay accepts clear HLS and MP4, blocks redirects, rejects unapproved hosts 
 
 ## Live room chat
 
-The room opens chat next to playback on a desktop and beneath the player on smaller screens. Paste emoji into the message box, choose a sticker, or attach a GIF, PNG, WebP, MP3, M4A, WAV, or Ogg file up to 2 MiB. Attachments play or display on demand. Messages and attachments persist in PostgreSQL for six hours from when they are sent. Each room loads up to 50 recent messages, capped at 5 MiB. Expired messages stop appearing at six hours and the running API purges them every minute. On restart, the API also purges anything that expired while it was offline. Deleting a room removes its messages.
+The room opens chat next to playback on a desktop and beneath the player on smaller screens. Paste emoji into the message box, choose a sticker, or attach a GIF, PNG, WebP, MP3, M4A, WAV, or Ogg file up to 2 MiB. Attachments travel over an authenticated HTTP endpoint and the live chat message carries only their metadata. Viewers can open attachments on demand. Messages and attachments persist in PostgreSQL for six hours from when they are sent. Each room loads up to 50 recent messages. Expired messages stop appearing at six hours and the running API purges them every minute. On restart, the API also purges anything that expired while it was offline. Deleting a room removes its messages.
 
 ## HTTPS deployment
 
@@ -54,7 +54,7 @@ Build with `pnpm build`. Start the API with `NODE_ENV=production` using `pnpm --
 
 Forward WebSocket upgrades for `/api/chat` through the reverse proxy. Chat history persists in PostgreSQL. Live WebSocket broadcasts and relay tickets currently run in a single API process. Avoid logging full paths under `/api/relay/`, since those paths contain temporary playback tickets.
 
-See [IMPLEMENTATION.txt](IMPLEMENTATION.txt) for the implementation notes and capacity estimate.
+Run `pnpm --filter @repo/api test:load` to repeat the isolated capacity test. See [PERFORMANCE_REPORT.txt](PERFORMANCE_REPORT.txt) for the measured workload, response times, and overload behavior, and [IMPLEMENTATION.txt](IMPLEMENTATION.txt) for feature details.
 
 Access tokens expire after ten minutes and are held in browser memory. Refresh tokens rotate on use, are stored as hashes in PostgreSQL, and are delivered in an HTTP-only cookie with a seven-day session expiry. Production cookies require HTTPS. Signing out revokes the session.
 
@@ -66,7 +66,9 @@ To grant admin access, look up the ID of an existing account you control in the 
 SELECT id FROM "User" WHERE email = 'your-account@example.com';
 ```
 
-Add `ADMIN_USER_IDS=<account-id>` to `apps/api/.env`. Use commas for multiple account IDs. Restart the API and sign in again. Open **API logs** from the dashboard or visit `/admin/logs`.
+Add `ADMIN_USER_IDS=<account-id>` to `apps/api/.env`. Use commas for multiple account IDs. To provision a separate admin account, run `pnpm --filter @repo/api admin:provision`. Its generated credentials go to the ignored, owner-only `.local-admin.txt` file. Restart the API and sign in again. Open **API logs** from the dashboard or visit `/admin/logs`.
+
+The server monitor shows room and WebSocket counts, pending joins, relay activity, API request latency, overload rejections, process memory, and event-loop delay. Run `pnpm audit:snapshot` to refresh the production dependency-advisory snapshot in the dashboard. The audit reflects the lockfile and package advisories. The runtime checks show configuration state.
 
 The log shows the endpoint, HTTP status, diagnostic, and request ID. Use the request ID shown on an error screen to find that request. The viewer refreshes every 10 seconds and shows up to 200 recent entries. It requires a valid admin session.
 

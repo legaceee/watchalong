@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../context/AuthContext';
 import { requestError } from '../request-error';
 import { Workspace } from '../components/Workspace';
+import { AdminOverview } from '../components/AdminOverview';
 
 interface LogEntry {
   timestamp: string;
@@ -55,9 +56,11 @@ export function AdminLogs() {
     <Workspace section="API logs"><div className="space-y-5">
       <Link className="btn-ghost" to="/">Watch rooms</Link>
       <div>
-        <h1 className="text-3xl font-semibold">API logs</h1>
+        <h1 className="text-3xl font-semibold">Server monitor</h1>
         <p className="text-ink-secondary mt-2">Up to 200 recent entries. Updates every 10 seconds.</p>
       </div>
+      <AdminOverview reload={reload} />
+      <h2 className="text-xl font-semibold">API logs</h2>
       <div className="flex flex-wrap items-end gap-3">
         <label className="space-y-1">
           <span className="block text-sm">Show</span>

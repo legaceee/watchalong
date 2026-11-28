@@ -34,6 +34,7 @@ function RoomPlayer({ id, invite, created }: { id: string; invite: string; creat
   const [error, setError] = useState('');
   const [syncError, setSyncError] = useState('');
   const [connectionError, setConnectionError] = useState('');
+  const [roomSocketLive, setRoomSocketLive] = useState(false);
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
   const [mediaError, setMediaError] = useState('');
@@ -64,8 +65,10 @@ function RoomPlayer({ id, invite, created }: { id: string; invite: string; creat
   }, []);
 
   useEffect(() => {
+    if (roomSocketLive) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
     async function poll() {
       try {
         const { data } = await api.get<RoomState>(path, {
@@ -80,6 +83,7 @@ function RoomPlayer({ id, invite, created }: { id: string; invite: string; creat
         }
         setError('');
         setConnectionError('');
+        failures = 0;
       } catch (error) {
         if (controller.signal.aborted) return;
         if (axios.isAxiosError(error) && [401, 404, 409].includes(error.response?.status ?? 0)) {
@@ -90,13 +94,17 @@ function RoomPlayer({ id, invite, created }: { id: string; invite: string; creat
           return;
         }
         setConnectionError(requestError(error, 'Room connection interrupted. Reconnecting…'));
+        failures++;
       }
-      if (!controller.signal.aborted) timer = setTimeout(poll, 3000);
+      if (!controller.signal.aborted) {
+        const delay = Math.min(25_000, 3500 * 2 ** failures);
+        timer = setTimeout(poll, delay * (0.8 + Math.random() * 0.4));
+      }
     }
-    if (created) timer = setTimeout(poll, 3000);
+    if (latest.current) timer = setTimeout(poll, 2500 + Math.random() * 1500);
     else void poll();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [path, invite, acceptPlayback, created]);
+  }, [path, invite, acceptPlayback, roomSocketLive]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -331,7 +339,7 @@ function RoomPlayer({ id, invite, created }: { id: string; invite: string; creat
             <button className="subtle-button destructive" disabled={busy} onClick={() => updateRoom('delete')}>Delete room</button>
           </div>
         </section>}
-        </div><ChatPanel roomId={id} invite={invite} onPlayback={acceptPlayback} /></div>
+        </div><ChatPanel roomId={id} invite={invite} onPlayback={acceptPlayback} onLive={setRoomSocketLive} /></div>
       </>}
     </Workspace>
   );

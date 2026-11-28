@@ -6,8 +6,12 @@ import { apiError } from '../services/api-log';
 import { roomSource } from '../services/discovery';
 import { findRoomAccess, roomAccessWhere } from '../services/room-access';
 import { broadcastPlayback, invalidateRoomChat } from '../services/chat';
+import { saveChatMessage, validatedContent } from '../services/chat';
+import { limits, live } from '../services/metrics';
+import rateLimit from 'express-rate-limit';
 import { canRelay, grantRelay, revokeRoomRelay } from '../services/relay';
 import type { RoomState } from '@repo/shared';
+import { CHAT_FILE_TYPES, CHAT_RETENTION_MS } from '@repo/shared';
 import { playbackState, type StoredPlayback } from '../services/room-playback';
 
 const router = Router();
@@ -94,6 +98,46 @@ router.put('/:id/playback', run(async (req, res) => {
 }));
 
 router.use(authenticateToken);
+
+router.post('/:id/chat-attachment', rateLimit({
+  windowMs: 60_000, max: 8, keyGenerator: (req: AuthRequest) => req.userId!,
+  standardHeaders: true, legacyHeaders: false,
+}), run(async (req, res) => {
+  const content = validatedContent(req.body ?? {});
+  if (!content || (content.kind !== 'image' && content.kind !== 'audio')) {
+    return apiError(res, 400, 'ATTACHMENT_INVALID', 'Select a supported attachment up to 2 MiB.');
+  }
+  const room = await findRoomAccess(req.params.id, req.userId!, req.get('x-room-invite'));
+  if (!room) return apiError(res, 404, 'ROOM_UNAVAILABLE', 'Room unavailable.');
+  if (!await saveChatMessage(req.params.id, content, req.userId!, room.userId === req.userId)) {
+    res.set('Retry-After', '2');
+    return apiError(res, 503, 'CHAT_BUSY', 'Chat storage is busy. Try again shortly.');
+  }
+  return res.sendStatus(204);
+}));
+
+router.get('/:id/chat/:message', run(async (req, res) => {
+  if (live.attachmentDownloads >= limits.attachmentTransfers) {
+    res.set('Retry-After', '2');
+    return apiError(res, 503, 'ATTACHMENT_BUSY', 'Downloads are busy. Try again shortly.');
+  }
+  live.attachmentDownloads++;
+  res.once('close', () => { live.attachmentDownloads--; });
+  const header = req.get('x-room-invite');
+  const invite = header && /^[0-9a-f]{64}$/.test(header) ? header : null;
+  const [attachment] = await prisma.$queryRaw<{ mime: string | null; data: string | null }[]>`
+    SELECT m."payload"->>'mime' AS mime, m."payload"->>'data' AS data
+    FROM "RoomChatMessage" m INNER JOIN "Stream" s ON s."id" = m."roomId"
+    WHERE m."id" = ${req.params.message} AND m."roomId" = ${req.params.id}
+      AND (s."userId" = ${req.userId!} OR s."invite" = ${invite})
+      AND m."createdAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - ${CHAT_RETENTION_MS} * INTERVAL '1 millisecond'
+  `;
+  if (!attachment?.data || !CHAT_FILE_TYPES.some(type => type === attachment.mime)) {
+    return apiError(res, 404, 'ATTACHMENT_UNAVAILABLE', 'This chat attachment is unavailable.');
+  }
+  res.set('Content-Security-Policy', "default-src 'none'; sandbox");
+  return res.type(attachment.mime!).send(Buffer.from(attachment.data, 'base64'));
+}));
 
 router.get('/', run(async (req, res) => {
   const streams = await prisma.stream.findMany({

@@ -12,7 +12,8 @@ export type ChatContent =
   | { kind: 'text'; text: string }
   | { kind: 'sticker'; sticker: string }
   | { kind: 'image' | 'audio'; mime: string; data: string };
-export type ChatMessage = ChatContent & { id: string; author: string; userId: string; at: number };
+export type ChatMessage = (ChatContent | { kind: 'image' | 'audio'; mime: string }) &
+  { id: string; author: string; userId: string; at: number };
 
 export interface RoomState {
   name: string;

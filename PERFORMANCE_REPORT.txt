@@ -1,0 +1,83 @@
+WATCHALONG REALTIME PERFORMANCE REPORT
+28 November 2026
+
+Outcome
+-------
+One local API process sustained 30 rooms with 60 authenticated WebSocket
+connections each (1,800 connections) during 70.7 seconds of text chat and
+playback changes. The test later connected 2,400 sockets across 30 rooms
+(80 per room) and verified that the room and server admission limits worked.
+
+Test workload and scope
+-----------------------
+The included benchmark starts a separate API process on a loopback-only
+ephemeral port. It uses Watchalong's signed tokens, WebSocket transport,
+join and write limits, room fan-out, playback route, and HTTP load shedding.
+A deterministic storage stand-in adds 25 ms per operation. The client and
+server ran on the same Windows development machine with Node.js 22.19.0.
+The load generator uses WebSocket clients, so it measures room coordination
+for direct provider or CDN playback. It does not decode video, transfer video
+bytes, run against production Neon, or benchmark internet latency.
+
+A separate smoke test used real Neon and verified the newly provisioned
+administrator, access controls for the monitoring endpoints, chat joins,
+attachment storage and retrieval, and metadata-only attachment notifications.
+Those checks validate the integration and do not measure Neon capacity.
+
+Measured at 1,800 connected viewers
+------------------------------------
+Activity                         Samples    p50 ms    p95 ms    p99 ms
+WebSocket join                      1800      214.3     332.4     345.6
+Text chat to the last of 60        3600       55.2      93.4     103.8
+Playback to the last of 60         1800       84.1     116.8     123.3
+Playback API response              1800       84.3     117.1     123.7
+
+All 324,000 expected chat and playback deliveries arrived. The API process
+peaked at 129 MiB RSS in 500 ms samples and finished at 128 MiB. Its event-loop
+p95 was 54 ms. No socket backpressure drops or chat write failures were
+observed in this workload.
+
+How the API reacted to abrupt overload
+--------------------------------------
+* Join surge: 540 new connections were attempted together while 1,800 were
+  already connected. The API admitted 256 and returned HTTP 503 with
+  Retry-After to the other 284. All 1,800 original sockets remained connected.
+* HTTP surge: 600 concurrent controlled requests were issued to a route with
+  450 ms of simulated work. The API accepted 160 and returned HTTP 503
+  (API_BUSY) to 440. The health endpoint responded after the burst. A follow-up request
+  succeeded in 464 ms, including its 450 ms of simulated work.
+* At the room cap, the 81st socket received WebSocket close code 1013.
+  At 2,400 total sockets, the next upgrade received HTTP 503.
+* Join authorization and chat writes each allow up to 32 in flight. The API
+  bounds unsent socket data, attachment uploads and downloads, and pending log
+  writes. The dashboard reports rejected work separately from capacity and
+  displays API errors with request IDs. Clients retry socket connections with
+  jitter and use staggered HTTP fallback while the socket is offline.
+
+Video delivery and production sizing
+------------------------------------
+Use direct playback from the provider or a media CDN for the tested topology.
+At 4 Mbps each, 1,800 relayed viewers alone would require about 7.2 Gbps of
+outbound video throughput, or 9 Gbps with 20% headroom, before overhead. The
+app relay still caps simultaneous upstream requests at 64. The benchmark
+does not establish capacity for 1,800 relayed viewers.
+
+Production capacity depends on the deployed CPU, network, proxy, provider,
+database plan and latency, and traffic mix. Login, session refresh, and
+discovery have separate limits. The realtime and relay state is currently
+local to one API process. Multiple replicas would need shared broadcast
+and relay state to serve the same rooms seamlessly.
+
+Admin monitoring and audit
+--------------------------
+The admin monitor at /admin/logs shows socket and room counts, API p95 latency
+buckets, 429 and 503 counts, major error codes, relay use, memory and event-loop
+delay. It also displays a dated production-dependency advisory snapshot and
+runtime configuration indicators. The post-patch snapshot reported 0 critical,
+18 high, 20 moderate and 3 low advisories. proxy-addr was updated to 2.0.8 for
+GHSA-jqcg-44mw-7w3h. The remaining findings are visible on the dashboard.
+The advisory snapshot covers dependencies and configuration indicators only.
+
+Reproduce: pnpm --filter @repo/api test:load
+Raw JSON result: apps/api/logs/load-test-result.json
+Refresh the advisory snapshot: pnpm audit:snapshot

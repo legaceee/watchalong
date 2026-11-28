@@ -3,6 +3,7 @@ import { STATUS_CODES } from 'node:http';
 import { appendFile, mkdir, readFile, rename, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { RequestHandler, Response } from 'express';
+import { live } from './metrics';
 
 type Level = 'info' | 'warn' | 'error';
 type LogDetails = { level: Level; code: string; message: string; method?: string; endpoint?: string;
@@ -14,8 +15,14 @@ const maxBytes = 1_048_576;
 const maxEntries = 200;
 let writes: Promise<void> = Promise.resolve();
 let fileHealthy = true;
+let pendingLogs = 0;
 
 export function writeLog(details: LogDetails) {
+  if (pendingLogs >= 256) {
+    live.droppedLogs++;
+    return Promise.resolve();
+  }
+  pendingLogs++;
   const line = JSON.stringify({ timestamp: new Date().toISOString(), ...details });
   writes = writes.then(async () => {
     await mkdir(path.dirname(logFile), { recursive: true, mode: 0o700 });
@@ -30,7 +37,7 @@ export function writeLog(details: LogDetails) {
     if (fileHealthy) console.error('[API] Could not write the API log file. Check the log directory permissions.');
     fileHealthy = false;
     console.error(line);
-  });
+  }).finally(() => { pendingLogs--; });
   return writes;
 }
 
@@ -64,9 +71,10 @@ export function apiError(res: Response, status: number, code: string, message: s
 
 function endpointName(url: string) {
   const pathname = url.split('?')[0].toLowerCase().replace(/\/$/, '');
-  if (/^\/api\/(auth\/(register|login|refresh|logout)|admin\/logs|streams|discovery)$/.test(pathname)) return pathname;
+  if (/^\/api\/(auth\/(register|login|refresh|logout)|admin\/(logs|overview)|streams|discovery)$/.test(pathname)) return pathname;
   if (/^\/api\/relay\/[^/]+\/[^/]+$/.test(pathname)) return '/api/relay/:grant/:asset';
-  const room = pathname.match(/^\/api\/streams\/[^/]+(?:\/(invite|playback|media|relay))?$/);
+  if (/^\/api\/streams\/[^/]+\/chat\/[^/]+$/.test(pathname)) return '/api/streams/:id/chat/:message';
+  const room = pathname.match(/^\/api\/streams\/[^/]+(?:\/(invite|playback|media|relay|chat-attachment))?$/);
   return room ? `/api/streams/:id${room[1] ? '/' + room[1] : ''}` : '/api/*';
 }
 

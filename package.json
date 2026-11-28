@@ -6,7 +6,13 @@
     "dev": "turbo run dev --filter=@repo/api --filter=@repo/web",
     "lint": "turbo run lint",
     "format": "prettier --write \"**/*.{ts,tsx,md}\"",
-    "check-types": "turbo run check-types"
+    "check-types": "turbo run check-types",
+    "audit:snapshot": "node apps/api/scripts/audit-snapshot.cjs"
+  },
+  "pnpm": {
+    "overrides": {
+      "proxy-addr": "2.0.8"
+    }
   },
   "devDependencies": {
     "prettier": "^3.7.4",

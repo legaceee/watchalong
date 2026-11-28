@@ -1,7 +1,7 @@
 import { ClipboardEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import { ImagePlus, MessageCircle, Music2, Send, SmilePlus, X } from 'lucide-react';
 import { CHAT_FILE_BYTES, CHAT_FILE_TYPES, CHAT_RETENTION_MS, CHAT_STICKERS, type ChatContent, type ChatMessage, type RoomMediaState } from '@repo/shared';
-import { refreshAccess, useAuth } from '../context/AuthContext';
+import { api, refreshAccess, useAuth } from '../context/AuthContext';
 
 type Status = 'connecting' | 'live' | 'offline' | 'closed';
 type Action = 'emoji' | 'sticker';
@@ -38,7 +38,38 @@ function encode(file: File): Promise<string> {
   });
 }
 
-export function ChatPanel({ roomId, invite, onPlayback }: { roomId: string; invite: string; onPlayback: (state: RoomMediaState) => void }) {
+function ChatAttachment({ roomId, invite, entry }: { roomId: string; invite: string; entry: ChatMessage }) {
+  const [url, setUrl] = useState('');
+  const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
+  const active = useRef<AbortController>();
+  useEffect(() => {
+    return () => { if (url) URL.revokeObjectURL(url); };
+  }, [url]);
+  useEffect(() => () => active.current?.abort(), []);
+  async function load() {
+    const controller = new AbortController();
+    active.current = controller;
+    setStatus('loading');
+    try {
+      const { data } = await api.get<Blob>(`/api/streams/${encodeURIComponent(roomId)}/chat/${encodeURIComponent(entry.id)}`, {
+        headers: { 'X-Room-Invite': invite }, responseType: 'blob', signal: controller.signal,
+      });
+      if (!controller.signal.aborted) setUrl(URL.createObjectURL(data));
+    } catch {
+      if (!controller.signal.aborted) setStatus('error');
+    }
+  }
+  if (url) return entry.kind === 'audio'
+    ? <audio aria-label="Shared audio" controls preload="none" src={url} />
+    : <img src={url} alt="Chat attachment" loading="lazy" />;
+  return <button type="button" className="subtle-button" onClick={() => void load()} disabled={status === 'loading'}>
+    {status === 'loading' ? 'Loading…' : status === 'error' ? 'Retry attachment' : entry.kind === 'audio' ? 'Load audio' : 'Show image'}
+  </button>;
+}
+
+export function ChatPanel({ roomId, invite, onPlayback, onLive }: {
+  roomId: string; invite: string; onPlayback: (state: RoomMediaState) => void; onLive: (live: boolean) => void;
+}) {
   const { token, user } = useAuth();
   const socket = useRef<WebSocket>();
   const list = useRef<HTMLDivElement>(null);
@@ -61,9 +92,11 @@ export function ChatPanel({ roomId, invite, onPlayback }: { roomId: string; invi
     let stopped = false;
     let retries = 0;
     let timeout: ReturnType<typeof setTimeout>;
+    let renewal: ReturnType<typeof setTimeout> | undefined;
     function connect() {
       if (stopped) return;
       setStatus('connecting');
+      onLive(false);
       const client = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/chat');
       socket.current = client;
       client.onopen = () => {
@@ -76,6 +109,7 @@ export function ChatPanel({ roomId, invite, onPlayback }: { roomId: string; invi
           if (packet.type === 'ready') {
             retries = 0;
             setStatus('live');
+            onLive(true);
             setError('');
           } else if (packet.type === 'playback') {
             onPlayback(packet.state);
@@ -90,6 +124,7 @@ export function ChatPanel({ roomId, invite, onPlayback }: { roomId: string; invi
       };
       client.onclose = event => {
         if (stopped) return;
+        onLive(false);
         if (event.code === 4403) {
           setEntries([]);
           setStatus('closed');
@@ -103,12 +138,19 @@ export function ChatPanel({ roomId, invite, onPlayback }: { roomId: string; invi
         if (event.code === 1013) {
           setError('Chat is busy or already open in several tabs.');
         }
-        timeout = setTimeout(connect, Math.min(12_000, 600 * 2 ** retries++));
+        const delay = Math.min(20_000, 900 * 2 ** retries++);
+        timeout = setTimeout(connect, delay * (0.75 + Math.random() * 0.5));
       };
     }
     connect();
-    return () => { stopped = true; clearTimeout(timeout); socket.current?.close(); socket.current = undefined; };
-  }, [roomId, invite, token, user?.id, onPlayback]);
+    try {
+      const payload = accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      const expiresAt = Number(JSON.parse(atob(payload)).exp) * 1000;
+      const delay = expiresAt - Date.now() - (30_000 + Math.random() * 90_000);
+      if (delay > 0) renewal = setTimeout(() => { void refreshAccess().catch(() => {}); }, delay);
+    } catch { /* Closing at token expiry still triggers the normal refresh path. */ }
+    return () => { stopped = true; clearTimeout(timeout); clearTimeout(renewal); socket.current?.close(); socket.current = undefined; };
+  }, [roomId, invite, token, user?.id, onPlayback, onLive]);
 
   useEffect(() => {
     const node = list.current;
@@ -164,7 +206,9 @@ export function ChatPanel({ roomId, invite, onPlayback }: { roomId: string; invi
       if (attachment) {
         const data = await encode(attachment);
         const mime = attachmentType(attachment);
-        if (!deliver({ kind: mime.startsWith('image/') ? 'image' : 'audio', mime, data })) return;
+        await api.post(`/api/streams/${encodeURIComponent(roomId)}/chat-attachment`, {
+          kind: mime.startsWith('image/') ? 'image' : 'audio', mime, data,
+        }, { headers: { 'X-Room-Invite': invite } });
         setAttachment(undefined);
       }
       if (draft.trim() && deliver({ kind: 'text', text: draft.trim() })) setDraft('');
@@ -202,8 +246,7 @@ export function ChatPanel({ roomId, invite, onPlayback }: { roomId: string; invi
         </div>
         {entry.kind === 'text' && <p>{entry.text}</p>}
         {entry.kind === 'sticker' && <div className="chat-sticker" aria-label="Sticker">{entry.sticker}</div>}
-        {entry.kind === 'image' && <img src={`data:${entry.mime};base64,${entry.data}`} alt="Chat attachment" loading="lazy" referrerPolicy="no-referrer" />}
-        {entry.kind === 'audio' && <audio aria-label="Shared audio" controls preload="none" src={`data:${entry.mime};base64,${entry.data}`} />}
+        {(entry.kind === 'image' || entry.kind === 'audio') && <ChatAttachment roomId={roomId} invite={invite} entry={entry} />}
       </div>)}
     </div>
     {unread && <button type="button" className="chat-new" onClick={() => {

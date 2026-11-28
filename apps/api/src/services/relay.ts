@@ -8,14 +8,13 @@ import { Transform } from 'node:stream';
 import { Router } from 'express';
 import { accessSecret } from '../middleware/auth';
 import { apiError } from './api-log';
+import { live } from './metrics';
 
 interface Grant { room: string; session: string; host: boolean; url: string; expires: number }
 class RelayError extends Error {}
 const grants = new Map<string, Grant>();
 const maxManifest = 2 * 1024 * 1024;
 const maxMedia = 1024 * 1024 * 1024;
-const maxActive = 64;
-let active = 0;
 const reserved = new BlockList();
 const embedHosts = ['youtube.com', 'youtu.be', 'youtube-nocookie.com', 'googlevideo.com'];
 for (const [ip, cidr] of [
@@ -153,7 +152,7 @@ relay.get('/:grant/:asset', (req, res) => {
     const raw = req.params.asset === 'main' ? grant.url : decodeAsset(key, req.params.asset);
     const url = raw && relayUrl(raw);
     if (!url) return apiError(res, 403, 'RELAY_ASSET_REJECTED', 'This media resource is unavailable.');
-    if (active >= maxActive) return apiError(res, 503, 'RELAY_BUSY', 'The media relay is busy. Try again shortly.');
+    if (live.relayActive >= live.relayLimit) return apiError(res, 503, 'RELAY_BUSY', 'The media relay is busy. Try again shortly.');
 
     const range = req.get('range');
     if (range && !/^bytes=(?:\d{1,14}-\d{0,14}|-\d{1,14})$/.test(range)) {
@@ -163,7 +162,7 @@ relay.get('/:grant/:asset', (req, res) => {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     res.once('close', cancel);
-    active++;
+    live.relayActive++;
     let upstream: IncomingMessage | undefined;
     try {
       const signal = manifest ? AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) : controller.signal;
@@ -212,7 +211,7 @@ relay.get('/:grant/:asset', (req, res) => {
       }), res);
     } finally {
       upstream?.destroy();
-      active--;
+      live.relayActive--;
       res.off('close', cancel);
     }
   }

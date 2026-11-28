@@ -4,6 +4,7 @@ import rateLimit from 'express-rate-limit';
 import path from 'node:path';
 import { createServer } from 'node:http';
 import { apiError, databaseIssue, failureDetails, logRequest, writeLog } from './services/api-log';
+import { live, limits, trackApi } from './services/metrics';
 
 const handleError: ErrorRequestHandler = (error, _req, res, next) => {
   if (res.headersSent) return next(error);
@@ -20,7 +21,7 @@ const handleError: ErrorRequestHandler = (error, _req, res, next) => {
 async function start() {
   const port = Number(process.env.PORT || 4000);
   const production = process.env.NODE_ENV === 'production';
-  const { accessSecret } = await import('./middleware/auth');
+  const { accessSecret, verifyAccess } = await import('./middleware/auth');
   accessSecret();
   if (production) {
     const origin = process.env.APP_ORIGIN;
@@ -40,13 +41,36 @@ async function start() {
     res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
     next();
   });
-  app.use('/api', logRequest, express.json({ limit: '8kb' }));
+  app.use('/api', logRequest, trackApi);
+  app.use('/api/streams/:roomId/chat-attachment', (_req, res, next) => {
+    if (live.attachmentUploads >= limits.attachmentTransfers) {
+      res.set('Retry-After', '2');
+      return apiError(res, 503, 'ATTACHMENT_BUSY', 'Uploads are busy. Try again shortly.');
+    }
+    live.attachmentUploads++;
+    res.once('close', () => { live.attachmentUploads--; });
+    return next();
+  }, express.json({ limit: '3mb' }));
+  app.use('/api', express.json({ limit: '8kb' }));
+  const refreshLimiter = rateLimit({
+    windowMs: 60_000, max: 2400, standardHeaders: true, legacyHeaders: false,
+    handler: (_req, res) => apiError(res, 429, 'REFRESH_RATE_LIMITED', 'Too many session refreshes. Try again shortly.'),
+  });
+  app.post('/api/auth/refresh', refreshLimiter);
   app.use('/api/auth', rateLimit({
     windowMs: 60_000, max: 60, standardHeaders: true, legacyHeaders: false,
+    skip: req => req.path.toLowerCase().replace(/\/$/, '') === '/refresh',
     handler: (_req, res) => apiError(res, 429, 'SESSION_RATE_LIMITED', 'Too many session requests. Try again shortly.'),
   }), auth.default);
   app.use('/api/streams', rateLimit({
     windowMs: 60_000, max: 240, standardHeaders: true, legacyHeaders: false,
+    keyGenerator: req => {
+      const token = req.headers.authorization?.match(/^Bearer (\S+)$/i)?.[1];
+      if (token && token.length < 2048) {
+        try { return 'account:' + verifyAccess(token).userId; } catch { /* unauthenticated request */ }
+      }
+      return 'ip:' + req.ip;
+    },
     handler: (_req, res) => apiError(res, 429, 'ROOM_RATE_LIMITED', 'Too many room requests. Try again shortly.'),
   }), streams.default);
   app.use('/api/admin', admin.default);
